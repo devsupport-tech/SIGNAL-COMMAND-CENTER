@@ -28,7 +28,7 @@ async function identity(req:NextRequest){
   }catch{return null;}
 }
 async function request(path:string,key:string,extra:Record<string,string>={}){
-  return fetch(base+path,{method:'GET',headers:{apikey:key,Authorization:'Bearer '+key,...extra},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(12000)});
+  return fetch(base+path,{method:'GET',headers:{apikey:process.env.SIGNAL_SUPABASE_ANON_KEY!,Authorization:'Bearer '+key,...extra},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(12000)});
 }
 const collections = {
   signals:{table:'signal_market_signals',fields:'id,business_id,category,title,summary,source_name,source_url,observed_at',order:'observed_at.desc'},
@@ -44,7 +44,7 @@ export async function GET(req:NextRequest){
   const owner=process.env.SIGNAL_DASHBOARD_OWNER_EMAIL?.trim().toLowerCase();
   if(!owner||email!==owner)return response({error:'Access not authorized.'},403);
   const key=process.env.SIGNAL_SUPABASE_BACKEND_KEY?.trim();
-  if(!key)return response({error:'Dashboard data connection is not configured.'},503);
+  if(!key||!process.env.SIGNAL_SUPABASE_ANON_KEY)return response({error:'Dashboard data connection is not configured.'},503);
   try{
     const q=new URLSearchParams({select:'id,slug,name',order:'name.asc',slug:'in.('+allowlisted.join(',')+')'});
     const ws=await request('/rest/v1/signal_businesses?'+q.toString(),key);

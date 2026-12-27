@@ -1,39 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
-export const dynamic = 'force-dynamic';
-const COOKIE = '__Host-signal-access';
-const base = 'https://supabase.signal.mjhcompanies.us';
-const origin = 'https://signal.mjhcompanies.us';
-function response(body: unknown, status = 200) {
-  return NextResponse.json(body, {status, headers:{'Cache-Control':'no-store'}});
+import { createPublicKey, verify } from 'node:crypto';
+export const dynamic='force-dynamic';
+export const runtime='nodejs';
+const issuer='https://team-workspace.cloudflareaccess.com';
+const audience='ad41177f71993eedbe5c15cd325c141900225c05632941bd33108a079db48311';
+const base='https://supabase.signal.mjhcompanies.us';
+const allowlisted=['ale-housing','cbrs','claims-master','commandhq','feathers','genesis','hhsn','interior-building','level-up','mjh','property-damage','skilled-trades-success','skilled-trades-workforce','supply-circuit'];
+function response(body:unknown,status=200){return NextResponse.json(body,{status,headers:{'Cache-Control':'private, no-store'}});}
+async function identity(req:NextRequest){
+  const token=req.headers.get('cf-access-jwt-assertion');
+  if(!token||token.length>12000)return null;
+  try{
+    const parts=token.split('.');if(parts.length!==3)return null;
+    const head=JSON.parse(Buffer.from(parts[0],'base64url').toString());
+    if(head.alg!=='RS256'||typeof head.kid!=='string')return null;
+    const r=await fetch(issuer+'/cdn-cgi/access/certs',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)});
+    if(!r.ok)return null;
+    const jwks=await r.json();
+    const jwk=(jwks.keys||[]).find((k:{kid:string;kty:string})=>k.kid===head.kid&&k.kty==='RSA');
+    if(!jwk)return null;
+    const pub=createPublicKey({key:jwk,format:'jwk'});
+    if(!verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),pub,Buffer.from(parts[2],'base64url')))return null;
+    const p=JSON.parse(Buffer.from(parts[1],'base64url').toString());
+    const now=Math.floor(Date.now()/1000);
+    if(p.iss!==issuer||!Array.isArray(p.aud)||!p.aud.includes(audience)||typeof p.exp!=='number'||p.exp<=now||typeof p.iat!=='number'||p.iat>now+60||(typeof p.nbf==='number'&&p.nbf>now+60)||typeof p.email!=='string'||typeof p.sub!=='string'||!p.sub)return null;
+    return p.email.trim().toLowerCase() as string;
+  }catch{return null;}
 }
-function config() { return process.env.SIGNAL_SUPABASE_ANON_KEY?.trim(); }
-function headers(key: string, token?: string) {
-  return {'apikey':key,'Authorization':'Bearer '+(token||key),'Content-Type':'application/json'};
-}
-async function request(path: string, key: string, token?: string, init?: RequestInit) {
-  return fetch(base+path,{...init,headers:{...headers(key,token),...init?.headers},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(12000)});
-}
-function clear(r: NextResponse) {r.cookies.set(COOKIE,'',{httpOnly:true,secure:true,sameSite:'strict',path:'/',maxAge:0});return r;}
-export async function POST(req: NextRequest) {
-  const from=req.headers.get('origin');
-  if(from!==origin && !(process.env.NODE_ENV!=='production'&&from===req.nextUrl.origin)) return response({error:'Origin not allowed'},403);
-  const key=config(); if(!key)return response({error:'Dashboard authentication is not configured.'},503);
-  try {
-    const d=await req.json();
-    if(d.action==='signout'){
-      const token=req.cookies.get(COOKIE)?.value;
-      if(token) await request('/auth/v1/logout?scope=local',key,token,{method:'POST'}).catch(()=>null);
-      return clear(response({ok:true}));
-    }
-    if(d.action!=='signin'||typeof d.email!=='string'||typeof d.password!=='string'||d.email.length>320||d.password.length>1024)return response({error:'Invalid login request'},400);
-    const auth=await request('/auth/v1/token?grant_type=password',key,undefined,{method:'POST',body:JSON.stringify({email:d.email.trim(),password:d.password})});
-    if(!auth.ok)return response({error:auth.status===429?'Too many sign-in attempts. Try again later.':'Unable to sign in. Check your credentials.'},auth.status===429?429:401);
-    const j=await auth.json();
-    if(typeof j.access_token!=='string'||!Number.isFinite(j.expires_in))return response({error:'Invalid authentication response'},502);
-    const r=response({ok:true});
-    r.cookies.set(COOKIE,j.access_token,{httpOnly:true,secure:true,sameSite:'strict',path:'/',maxAge:Math.max(0,Math.min(3600,j.expires_in))});
-    return r;
-  } catch {return response({error:'Authentication service unavailable.'},503);}
+async function request(path:string,key:string,extra:Record<string,string>={}){
+  return fetch(base+path,{method:'GET',headers:{apikey:process.env.SIGNAL_SUPABASE_ANON_KEY!,Authorization:'Bearer '+key,...extra},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(12000)});
 }
 const collections = {
   signals:{table:'signal_market_signals',fields:'id,business_id,category,title,summary,source_name,source_url,observed_at',order:'observed_at.desc'},
@@ -42,30 +37,32 @@ const collections = {
   jobs:{table:'signal_job_runs',fields:'id,business_id,workflow_name,state,started_at,finished_at,records_processed',order:'started_at.desc'},
   integrations:{table:'signal_integrations',fields:'id,business_id,provider,state,last_checked_at,status_message',order:'provider.asc'}
 } as const;
-export async function GET(req: NextRequest) {
-  const key=config(); if(!key)return response({error:'Dashboard authentication is not configured.'},503);
-  const token=req.cookies.get(COOKIE)?.value;if(!token)return response({error:'Sign in required'},401);
+
+export async function GET(req:NextRequest){
+  const email=await identity(req);
+  if(!email)return response({error:'Cloudflare Access email-code session required.'},401);
+  const owner=process.env.SIGNAL_DASHBOARD_OWNER_EMAIL?.trim().toLowerCase();
+  if(!owner||email!==owner)return response({error:'Access not authorized.'},403);
+  const key=process.env.SIGNAL_SUPABASE_BACKEND_KEY?.trim();
+  if(!key||!process.env.SIGNAL_SUPABASE_ANON_KEY)return response({error:'Dashboard data connection is not configured.'},503);
   try{
-    const userResult=await request('/auth/v1/user',key,token);
-    if(userResult.status===401||userResult.status===403)return clear(response({error:'Session expired'},401));
-    if(!userResult.ok)return response({error:'Authentication service unavailable'},502);
-    const user=await userResult.json();
-    const ws=await request('/rest/v1/signal_businesses?select=id,slug,name&order=name.asc',key,token);
+    const q=new URLSearchParams({select:'id,slug,name',order:'name.asc',slug:'in.('+allowlisted.join(',')+')'});
+    const ws=await request('/rest/v1/signal_businesses?'+q.toString(),key);
     if(!ws.ok)return response({error:'Workspace registry unavailable'},502);
     const workspaces=await ws.json() as {id:string;slug:string;name:string}[];
     const workspace=req.nextUrl.searchParams.get('workspace')||'all';
     const selected=workspaces.find(w=>w.slug===workspace);
     if(workspace!=='all'&&!selected)return response({error:'Workspace not authorized'},403);
-    if(!workspaces.length)return response({email:user.email,workspaces,collections:{},membershipRequired:true});
+    if(!workspaces.length)return response({email,workspaces,collections:{},membershipRequired:true});
+    const ids=selected?[selected.id]:workspaces.map(w=>w.id);
+    if(ids.some(id=>!/^[0-9a-f-]{36}$/i.test(id)))return response({error:'Invalid workspace registry'},502);
     const entries=await Promise.all(Object.entries(collections).map(async ([name,def])=>{
-      const q=new URLSearchParams({select:def.fields,order:def.order,limit:'50'});
-      if(selected)q.set('business_id','eq.'+selected.id);
-      const r=await request('/rest/v1/'+def.table+'?'+q.toString(),key,token,{headers:{Prefer:'count=exact'}});
-      if(!r.ok)throw new Error('Collection unavailable');
-      const data=await r.json();
-      const total=r.headers.get('content-range')?.split('/').pop();
-      return [name,{rows:data,total:total&&/^\d+$/.test(total)?Number(total):null}];
+      const p=new URLSearchParams({select:def.fields,order:def.order,limit:'50',business_id:'in.('+ids.join(',')+')'});
+      const r=await request('/rest/v1/'+def.table+'?'+p.toString(),key,{Prefer:'count=exact'});
+      if(!r.ok)throw Error('Collection unavailable');
+      const rows=await r.json();const total=r.headers.get('content-range')?.split('/').pop();
+      return [name,{rows,total:total&&/^\d+$/.test(total)?Number(total):null}];
     }));
-    return response({email:user.email,workspaces,collections:Object.fromEntries(entries),membershipRequired:false});
+    return response({email,workspaces,collections:Object.fromEntries(entries),membershipRequired:false});
   }catch{return response({error:'Unable to load SIGNAL data. Try again.'},502);}
 }

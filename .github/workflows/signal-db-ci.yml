@@ -1,0 +1,50 @@
+name: SIGNAL database security checks
+on:
+  pull_request:
+    paths: ['db/**', '.github/workflows/signal-db-ci.yml']
+  push:
+    branches: ['feat/signal-data-foundation']
+    paths: ['db/**', '.github/workflows/signal-db-ci.yml']
+permissions:
+  contents: read
+jobs:
+  sql-security:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable_ci_password
+          POSTGRES_DB: signal_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d signal_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: disposable_ci_password
+      PGDATABASE: signal_ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare disposable Supabase-compatible authorization fixture
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema auth;
+          create table auth.users(id uuid primary key, email text, aud text, role text, created_at timestamptz, updated_at timestamptz);
+          create function auth.uid() returns uuid language sql stable as $$
+            select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+          $$;
+          grant usage on schema auth to authenticated,anon,service_role;
+          grant usage on schema public to authenticated,anon,service_role;
+          SQL
+      - name: Apply bootstrap
+        run: psql -v ON_ERROR_STOP=1 -f db/bootstrap.sql
+      - name: Verify tenant isolation and grants
+        run: psql -v ON_ERROR_STOP=1 -f db/verify.sql
